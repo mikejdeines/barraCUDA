@@ -1,4 +1,4 @@
-"""Run slice-wise Cellpose-SAM plus uSegment3D on stitched OME-NGFF images."""
+"""Run 3D Cellpose-SAM on stitched OME-NGFF images."""
 
 from __future__ import annotations
 
@@ -343,22 +343,6 @@ def _mask_centroid_in_tile_core(mask_zyx: np.ndarray, tile: _YxTile) -> bool:
 	)
 
 
-def _extract_cell_probability_2d(flows: Any, fallback_shape: tuple[int, int]) -> np.ndarray:
-	if isinstance(flows, (tuple, list)):
-		if len(flows) >= 3:
-			arr = np.asarray(flows[2])
-			if arr.shape == fallback_shape:
-				return arr.astype(np.float32, copy=False)
-			squeezed = np.squeeze(arr)
-			if squeezed.shape == fallback_shape:
-				return squeezed.astype(np.float32, copy=False)
-		for item in flows:
-			arr = np.asarray(item)
-			if arr.shape == fallback_shape:
-				return arr.astype(np.float32, copy=False)
-	return np.zeros(fallback_shape, dtype=np.float32)
-
-
 def _normalize_slice_to_uint8(slice_2d: np.ndarray) -> np.ndarray:
 	arr = np.asarray(slice_2d, dtype=np.float32)
 	if arr.size == 0:
@@ -409,189 +393,6 @@ def _save_overlay_pngs(
 		written_paths.append(out_path)
 
 	return written_paths
-
-
-def _link_slice_instances_across_z(
-	labels_zyx: np.ndarray,
-	min_overlap_px: int,
-	min_iou: float,
-) -> np.ndarray:
-	"""Link 2D instance masks across adjacent z-slices into 3D object IDs."""
-	if labels_zyx.ndim != 3:
-		raise ValueError(f"Expected ZYX labels, got shape {labels_zyx.shape}")
-
-	z_dim = int(labels_zyx.shape[0])
-	node_parent: list[int] = [0]
-	next_node_id = 1
-	slice_node_maps: list[dict[int, int]] = []
-
-	def _make_node() -> int:
-		nonlocal next_node_id
-		node_id = next_node_id
-		next_node_id += 1
-		node_parent.append(node_id)
-		return node_id
-
-	def _find(node: int) -> int:
-		while node_parent[node] != node:
-			node_parent[node] = node_parent[node_parent[node]]
-			node = node_parent[node]
-		return node
-
-	def _union(a: int, b: int) -> None:
-		ra = _find(a)
-		rb = _find(b)
-		if ra != rb:
-			node_parent[rb] = ra
-
-	for z_idx in range(z_dim):
-		plane = labels_zyx[z_idx]
-		local_ids = np.unique(plane)
-		local_ids = local_ids[local_ids > 0]
-		curr_map: dict[int, int] = {}
-		for local_id in local_ids:
-			curr_map[int(local_id)] = _make_node()
-		slice_node_maps.append(curr_map)
-
-		if z_idx == 0:
-			continue
-
-		prev_plane = labels_zyx[z_idx - 1]
-		prev_map = slice_node_maps[z_idx - 1]
-		if not prev_map or not curr_map:
-			continue
-
-		prev_areas = np.bincount(prev_plane.ravel())
-		curr_areas = np.bincount(plane.ravel())
-
-		for curr_local, curr_node in curr_map.items():
-			curr_mask = plane == curr_local
-			overlaps = prev_plane[curr_mask]
-			if overlaps.size == 0:
-				continue
-
-			overlap_ids, overlap_counts = np.unique(overlaps[overlaps > 0], return_counts=True)
-			if overlap_ids.size == 0:
-				continue
-
-			curr_area = int(curr_areas[curr_local]) if curr_local < curr_areas.size else int(curr_mask.sum())
-			for prev_local, inter in zip(overlap_ids, overlap_counts):
-				inter_px = int(inter)
-				if inter_px < int(min_overlap_px):
-					continue
-
-				prev_local_int = int(prev_local)
-				if prev_local_int not in prev_map:
-					continue
-				prev_area = int(prev_areas[prev_local_int]) if prev_local_int < prev_areas.size else int((prev_plane == prev_local_int).sum())
-				union_px = curr_area + prev_area - inter_px
-				if union_px <= 0:
-					continue
-				iou = float(inter_px) / float(union_px)
-				if iou >= float(min_iou):
-					_union(curr_node, prev_map[prev_local_int])
-
-	if next_node_id == 1:
-		return np.zeros_like(labels_zyx, dtype=np.int32)
-
-	root_to_final: dict[int, int] = {}
-	next_final_id = 1
-	merged = np.zeros_like(labels_zyx, dtype=np.int32)
-
-	for z_idx in range(z_dim):
-		plane = labels_zyx[z_idx]
-		curr_map = slice_node_maps[z_idx]
-		if not curr_map:
-			continue
-		for local_id, node in curr_map.items():
-			root = _find(node)
-			final_id = root_to_final.get(root)
-			if final_id is None:
-				final_id = next_final_id
-				root_to_final[root] = final_id
-				next_final_id += 1
-			merged[z_idx][plane == local_id] = final_id
-
-	return merged
-
-
-def _run_cellpose_sam_z_slices(
-	model: Any,
-	volume_zyx: np.ndarray,
-	diameter: float | None,
-	flow_threshold: float,
-	cellprob_threshold: float,
-) -> tuple[np.ndarray, np.ndarray]:
-	"""Run Cellpose-SAM independently on every Z plane of a ZYX volume."""
-	if volume_zyx.ndim != 3:
-		raise ValueError(f"Expected ZYX volume, got shape {volume_zyx.shape}")
-
-	labels_zyx = np.zeros(volume_zyx.shape, dtype=np.int32)
-	cellprob_zyx = np.zeros(volume_zyx.shape, dtype=np.float32)
-
-	for z_idx in range(int(volume_zyx.shape[0])):
-		slice_yx = np.asarray(volume_zyx[z_idx], dtype=np.float32)
-		masks_yx, flows, _styles = model.eval(
-			slice_yx,
-			do_3D=False,
-			channel_axis=None,
-			z_axis=None,
-			channels=[0, 0],
-			diameter=diameter,
-			flow_threshold=flow_threshold,
-			cellprob_threshold=cellprob_threshold,
-		)
-		masks_yx = np.asarray(masks_yx, dtype=np.int32)
-		if masks_yx.shape != slice_yx.shape:
-			raise ValueError(
-				f"Cellpose-SAM mask shape {masks_yx.shape} does not match z={z_idx} input {slice_yx.shape}"
-			)
-		labels_zyx[z_idx] = masks_yx
-		cellprob_zyx[z_idx] = _extract_cell_probability_2d(flows, fallback_shape=slice_yx.shape)
-
-	return labels_zyx, cellprob_zyx
-
-
-def _run_usegment3d_from_xy_labels(
-	labels_zyx: np.ndarray,
-	min_mask_voxels: int,
-	dtform_method: str,
-	n_cpu: int | None,
-) -> np.ndarray:
-	"""Aggregate ZYX slice labels into 3D objects with uSegment3D indirect mode.
-
-	Coordinate convention: the input and output are ZYX label volumes. The only
-	orthoview supplied to uSegment3D is the XY view, i.e. one 2D Cellpose-SAM
-	mask image for each z-level. XZ/YZ orthoviews are passed as empty inputs.
-	"""
-	if labels_zyx.ndim != 3:
-		raise ValueError(f"Expected ZYX labels, got shape {labels_zyx.shape}")
-	if not np.any(labels_zyx > 0):
-		return np.zeros_like(labels_zyx, dtype=np.int32)
-
-	import segment3D.parameters as usegment3d_params
-	import segment3D.usegment3d as usegment3d
-
-	params = usegment3d_params.get_2D_to_3D_aggregation_params()
-	params["indirect_method"]["dtform_method"] = str(dtform_method)
-	params["indirect_method"]["n_cpu"] = n_cpu
-	params["postprocess_binary"]["remove_small_objects"] = max(0, int(min_mask_voxels))
-	params["connected_component"]["min_area"] = max(1, min(5, int(min_mask_voxels)))
-
-	masks_zyx, _intermediates = usegment3d.aggregate_2D_to_3D_segmentation_indirect_method(
-		segmentations=[np.asarray(labels_zyx, dtype=np.int32), [], []],
-		params=params,
-		img_xy_shape=labels_zyx.shape,
-		precomputed_binary=None,
-		savefolder=None,
-		basename=None,
-	)
-	masks_zyx = np.asarray(masks_zyx, dtype=np.int32)
-	if masks_zyx.shape != labels_zyx.shape:
-		raise ValueError(
-			f"uSegment3D mask shape {masks_zyx.shape} does not match input label shape {labels_zyx.shape}"
-		)
-	return masks_zyx
 
 
 def _mask_to_footprint(mask_zyx: np.ndarray, transform: dict[str, float]) -> Polygon | MultiPolygon | None:
@@ -673,15 +474,14 @@ def run_cellpose_on_ngff(
 	tile_size_yx: int | tuple[int, int] | list[int] | None = 2048,
 	tile_overlap_yx: int | tuple[int, int] | list[int] = 128,
 	write_overlays: bool = False,
+	*,
+	rebase_origin: bool = True,
 ) -> gpd.GeoDataFrame:
-	"""Run tiled Cellpose-SAM on each z-level, then aggregate masks with uSegment3D.
+	"""Segment each full-depth YX tile with Cellpose-SAM and export its nuclei.
 
-	Input image convention is TCZYX in OME-NGFF and ZYX after extraction.
-	Cellpose-SAM is run independently on each YX z-slice within each XY tile.
-	uSegment3D receives each tile's ZYX label stack as the XY orthoview and
-	returns a ZYX 3D instance-label volume. Tile coordinates are converted back
-	to global micrometer coordinates, then rebased so the lower-left corner at
-	z=0 is (0, 0, 0).
+	Multi-plane tiles use native 3D inference with NGFF voxel spacing.
+	Single-plane images use 2D inference. The legacy usegment3d arguments
+	are accepted for compatibility and have no effect.
 	"""
 	from cellpose import models
 
@@ -737,29 +537,35 @@ def run_cellpose_on_ngff(
 		"pps_z": 1.0,
 	})
 
+	voxel_sizes = _extract_voxel_sizes_zyx_from_group(group)
+	anisotropy = voxel_sizes["z"] / voxel_sizes["x"]
 	for tile_idx, tile in enumerate(tiles):
 		volume_zyx = _extract_zyx_tile(arr, t_index=time_index, c_index=channel_index, tile=tile)
 		tile_transform = _tile_transform(transform, tile)
-		labels_zyx, cellprob = _run_cellpose_sam_z_slices(
-			model=model,
-			volume_zyx=volume_zyx,
+		is_3d = volume_zyx.shape[0] > 1
+		image = volume_zyx if is_3d else volume_zyx[0]
+		masks, flows, _styles = model.eval(
+			image,
+			do_3D=is_3d,
+			z_axis=0 if is_3d else None,
+			channel_axis=None,
+			anisotropy=anisotropy if is_3d else None,
 			diameter=diameter,
 			flow_threshold=flow_threshold,
 			cellprob_threshold=cellprob_threshold,
+			min_size=min_mask_voxels,
 		)
-		masks = _run_usegment3d_from_xy_labels(
-			labels_zyx=labels_zyx,
-			min_mask_voxels=min_mask_voxels,
-			dtform_method=usegment3d_dtform_method,
-			n_cpu=usegment3d_n_cpu,
-		)
-
-		masks = np.asarray(masks, dtype=np.int32)
-		if masks.shape != volume_zyx.shape:
+		masks = np.asarray(masks)
+		cellprob = np.asarray(flows[2])
+		del flows
+		if masks.shape != image.shape or cellprob.shape != image.shape:
 			raise ValueError(
-				f"uSegment3D mask shape {masks.shape} does not match tile input shape {volume_zyx.shape} "
-				f"for {group_path} tile {tile_idx}"
+				f"Cellpose-SAM returned masks {masks.shape} and cell probabilities {cellprob.shape} "
+				f"for input {image.shape} in {group_path} tile {tile_idx}"
 			)
+		if not is_3d:
+			masks = masks[None]
+			cellprob = cellprob[None]
 		if overlay_dir is not None:
 			tile_overlay_group = (
 				f"{group_path.strip('/') or 'root'}/"
@@ -784,9 +590,7 @@ def run_cellpose_on_ngff(
 			z_coords = np.where(np.any(obj_mask, axis=(1, 2)))[0]
 			z_min_um = float(z_coords.min()) * tile_transform["pps_z"] + tile_transform["stage_z"]
 			z_max_um = float(z_coords.max()) * tile_transform["pps_z"] + tile_transform["stage_z"]
-			# Score is the mean per-slice Cellpose-SAM cell probability over the
-			# final uSegment3D object footprint.
-			score = float(np.mean(cellprob[obj_mask])) if voxel_count > 0 else float("-inf")
+			score = float(np.mean(cellprob[obj_mask]))
 
 			records.append({
 				"mask_id": mask_counter,
@@ -824,7 +628,8 @@ def run_cellpose_on_ngff(
 			geometry="geometry",
 			crs=None,
 		)
-	gdf = _rebase_origin(gdf)
+	if rebase_origin:
+		gdf = _rebase_origin(gdf)
 	_write_geodataframe_parquet(gdf, output_parquet_path)
 	return gdf
 

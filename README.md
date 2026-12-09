@@ -7,8 +7,7 @@ GPU image processing, spot decoding, Cellpose segmentation, 3D segmentation, and
 
 ## Installation
 
-Use Python 3.12 for the full workflow. The base package requires Python 3.12 or
-newer; the published u-Segment3D package currently requires Python below 3.13.
+The base package requires Python 3.12 or newer.
 To install:
 ```bash
 git clone https://github.com/mikejdeines/barraCUDA
@@ -47,16 +46,7 @@ python -m pip install '.[cellpose]'
 This extra installs Cellpose and PyTorch. Choose a PyTorch build compatible with
 your GPU using the [PyTorch installation instructions](https://pytorch.org/get-started/locally/).
 The environment's `torch==2.11.0+cu126` is a CUDA 12.8 build, and the package
-metadata leaves that build selection to the target environment.
-
-**Segmentation also requires a compatible installation of `uSegment3D`.** The
-published [u-Segment3D](https://pypi.org/project/u-Segment3D/) dependency metadata
-requires `numpy<2.0`, `cellpose<4.0`, and `pyarrow<21`, conflicting with the supplied
-environment and this code's Cellpose-SAM workflow. It is therefore not included
-in an install extra. Resolve this with a compatible upstream release or a
-validated local build before calling `run_cellpose_on_ngff`; the `cellpose` extra
-alone is insufficient. Do not bypass dependency checks to force these releases
-into the same environment. We recommend 
+metadata leaves that build selection to the environment.
 
 ## Usage
 
@@ -75,5 +65,55 @@ Conversion replaces an existing output .zarr store.
 | `barracuda.image_conversion` | Convert CZI images and PSF TIFFs; extract DAPI |
 | `barracuda.image_processing` | Normalize, register, filter, and deconvolve image stacks |
 | `barracuda.decode_spots` | Decode MERFISH spots, filter calls, and generate QC plots |
-| `barracuda.run_cellpose` | Segment nuclei with Cellpose-SAM and u-Segment3D |
+| `barracuda.run_cellpose` | Segment nuclei in 3D with Cellpose-SAM |
 | `barracuda.create_spatialdata` | Assemble transcript and nucleus data into SpatialData |
+
+### From a converted image to SpatialData
+
+```python
+from barracuda.workflow import run_workflow
+
+sdata = run_workflow(
+    "sample.zarr",
+    output_data="output_data",
+    psf_path="psfs",  # directory containing converted PSF Zarr stores
+    codebook_path="codebook.csv",
+    experiment_json="experiment.json",
+    dapi_channel=0,
+    dapi_timepoint=0,
+    bead_channel=None,
+    min_size=3,
+    min_intensity=0.1,
+)
+```
+
+Set the zero-based channel and timepoint indices and decoding thresholds for your
+experiment. Install both the `cuda12` and `cellpose` extras for the full workflow.
+The run writes `processed.zarr`, decoding results in `decoded/`, `nuclei.parquet`,
+and the final `spatialdata.zarr` inside the output directory. Use fresh output
+paths for each run. Nuclei and transcripts share the stitched image origin.
+
+### Mapping codebook readouts with `experiment.json`
+
+`experiment.json` tells the decoder which image volume contains each barcode
+readout. For a `codebook.csv` with the header `gene,bit1,bit2,bit3`, the file
+could look like this:
+
+```json
+{
+  "mappings": [
+    {"readout": "bit1", "round": 0, "channel": 1},
+    {"readout": "bit2", "round": 0, "channel": 2},
+    {"readout": "bit3", "round": 1, "channel": 1}
+  ]
+}
+```
+
+`round` and `channel` are zero-based integer indices on the T and C axes of the
+converted image (TCZYX). Here, `bit1` and `bit3` use the same channel in
+successive imaging rounds. Set these indices from your acquisition layout.
+
+Include one entry for every readout column and match its header exactly,
+including capitalization. The decoder uses the codebook column order, so the
+entries can appear in any order. It skips the metadata columns `name`, `gene`,
+`id`, and `transcript_id` when matching readouts.

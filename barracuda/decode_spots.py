@@ -1661,8 +1661,10 @@ def save_spots(
 	spots: list[dict[str, Any]],
 	output_path: str | Path,
 	pixel_size_um: tuple[float, float, float] = (1.0, 1.0, 1.0),
+	*,
+	rebase_origin: bool = True,
 ) -> Path:
-	"""Save spot list to CSV with origin rebased to lower-left at z=0 (µm)."""
+	"""Save spot coordinates in µm, optionally rebased to the lower-left at z=0."""
 	out = Path(output_path)
 	out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1673,22 +1675,22 @@ def save_spots(
 	# Rebase output coordinates so the lower-left corner on the z=0 plane
 	# is the origin (0, 0, 0). If z=0 is absent, use the minimum-z plane.
 	z_vals = np.asarray([float(s["z"]) * z_um for s in spots], dtype=np.float64)
-	plane_z = 0.0 if np.any(np.isclose(z_vals, 0.0, atol=1e-6)) else float(np.min(z_vals))
-	plane_mask = np.isclose(z_vals, plane_z, atol=1e-6)
-
 	x_vals = np.asarray([float(s["x"]) * x_um for s in spots], dtype=np.float64)
 	y_vals = np.asarray([float(s["y"]) * y_um for s in spots], dtype=np.float64)
-	origin_x = float(np.min(x_vals[plane_mask])) if np.any(plane_mask) else float(np.min(x_vals))
-	origin_y = float(np.min(y_vals[plane_mask])) if np.any(plane_mask) else float(np.min(y_vals))
-	origin_z = plane_z
+	if rebase_origin:
+		plane_z = 0.0 if np.any(np.isclose(z_vals, 0.0, atol=1e-6)) else float(np.min(z_vals))
+		plane_mask = np.isclose(z_vals, plane_z, atol=1e-6)
+		x_vals -= np.min(x_vals[plane_mask])
+		y_vals -= np.min(y_vals[plane_mask])
+		z_vals -= plane_z
 
 	records = []
 	for idx, s in enumerate(spots):
 		records.append({
 			"gene": s["gene"],
-			"x": float(x_vals[idx] - origin_x),
-			"y": float(y_vals[idx] - origin_y),
-			"z": float(z_vals[idx] - origin_z),
+			"x": float(x_vals[idx]),
+			"y": float(y_vals[idx]),
+			"z": float(z_vals[idx]),
 		})
 
 	return _write_records_csv(records, columns=["gene", "x", "y", "z"], output_path=out)
@@ -1712,6 +1714,8 @@ def decode_images(
 	tile_shape_zyx: tuple[int, int, int] | None = None,
 	tile_overlap_zyx: tuple[int, int, int] | None = None,
 	batch_size_xyz: tuple[int, int, int] | None = None,
+	*,
+	rebase_origin: bool = True,
 ) -> list[dict[str, Any]]:
 	"""Decode OME-Zarr image groups and save spot calls with spatial overlap merging."""
 	t_pipeline = time.perf_counter()
@@ -1905,7 +1909,7 @@ def decode_images(
 		z_scale=overlap_z_scale,
 	)
 
-	save_spots(resolved, out_root / "decoded_spots.csv")
+	save_spots(resolved, out_root / "decoded_spots.csv", rebase_origin=rebase_origin)
 	save_spot_qc_pdf(resolved, out_root / "decoded_spots_qc.pdf")
 	_profile_add(timing_stats, "merge_filter_save_s", time.perf_counter() - t_post)
 	_profile_add(timing_stats, "total_s", time.perf_counter() - t_pipeline)

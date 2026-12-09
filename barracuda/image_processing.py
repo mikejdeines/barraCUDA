@@ -1842,7 +1842,13 @@ def process_zarr(
 		{
 			"version": "0.4",
 			"axes": [{"name": ax, "type": _AXIS_TYPES.get(ax, "space")} for ax in "tczyx"],
-			"datasets": [{"path": "0"}],
+			"datasets": [{
+				"path": "0",
+				"coordinateTransformations": [{
+					"type": "scale",
+					"scale": [1, 1, *(float(stitched_transform[f"physical_pixel_size_{ax}"]) for ax in "zyx")],
+				}],
+			}],
 		}
 	]
 	profile_add(timing_stats, "write_s", time.perf_counter() - t_write)

@@ -148,6 +148,8 @@ def create_table(sdata):
 	row_idx: list[int] = []
 	col_idx: list[int] = []
 	data_vals: list[int] = []
+	if "z_min" not in nuclei_gdf and {"z_min_um", "z_max_um"} <= set(nuclei_gdf):
+		nuclei_gdf = nuclei_gdf.rename(columns={"z_min_um": "z_min", "z_max_um": "z_max"})
 	if "z_min" not in nuclei_gdf.columns:
 		def get_z_bounds(poly):
 			bounds = shapely.get_coordinates(poly)

@@ -49,8 +49,6 @@ cuda12 = [
     "cucim-cu12>=26.10.0",
 ]
 kvikio = ["kvikio-cu12>=26.10.0"]
-# u-Segment3D's published dependency constraints conflict with this environment.
-# A compatible segment3D installation is also required; see README.
 cellpose = ["cellpose>=4.2.1.1", "torch>=2.11.0"]
 dev = ["build>=1.2.2", "twine>=6"]
 
